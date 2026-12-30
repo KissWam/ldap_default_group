@@ -130,17 +130,13 @@ function plugin_ldapdefaultgroup_set_default_group($users_id, $force = false) {
         }
     }
 
-    $iterator = $DB->request([
-        'SELECT' => ['groups_id'],
-        'FROM'   => 'glpi_groups_users',
-        'WHERE'  => [
-            'users_id' => $users_id
-        ],
-        'ORDER'  => ['is_dynamic DESC', 'id ASC'],
-        'LIMIT'  => 1
-    ]);
+    $cfg = plugin_ldapdefaultgroup_get_config();
+    $groups_id = plugin_ldapdefaultgroup_pick_group_id(
+        $users_id,
+        (string)($cfg['selection_strategy'] ?? 'dynamic_first')
+    );
 
-    if (count($iterator) === 0) {
+    if ($groups_id <= 0) {
         if ($current_group_id !== 0) {
             $user->update([
                 'id'        => $users_id,
@@ -150,9 +146,6 @@ function plugin_ldapdefaultgroup_set_default_group($users_id, $force = false) {
         }
         return true;
     }
-
-    $row = $iterator->current();
-    $groups_id = (int)$row['groups_id'];
 
     if ($current_group_id === $groups_id) {
         return true;
@@ -180,12 +173,74 @@ function plugin_ldapdefaultgroup_set_default_group($users_id, $force = false) {
 
     return false;
 }
+/**
+ * 按策略从用户的群组关系中选择首选群组 ID。
+ *
+ * - dynamic_first（默认，向后兼容）：is_dynamic DESC, relation id ASC
+ * - deepest_first（组织层级末级优先）：group.level DESC, is_dynamic DESC, relation id ASC
+ *   依赖 Full path of organizational structure 插件维护的 glpi_groups.level/completename；
+ *   若层级未建立（level 全为 1 或 0），结果自然退化为动态优先，不产生副作用。
+ *
+ * @return int 0 表示用户无群组关系
+ */
+function plugin_ldapdefaultgroup_pick_group_id($users_id, $strategy = 'dynamic_first') {
+    global $DB;
+
+    $rows = [];
+    $iterator = $DB->request([
+        'SELECT' => ['id', 'groups_id', 'is_dynamic'],
+        'FROM'   => 'glpi_groups_users',
+        'WHERE'  => ['users_id' => (int)$users_id]
+    ]);
+    foreach ($iterator as $row) {
+        $rows[] = [
+            'rel_id'    => (int)$row['id'],
+            'groups_id' => (int)$row['groups_id'],
+            'is_dynamic' => (int)$row['is_dynamic'],
+            'level'     => 1,
+        ];
+    }
+    if (count($rows) === 0) {
+        return 0;
+    }
+
+    if ($strategy === 'deepest_first') {
+        $ids = array_values(array_unique(array_column($rows, 'groups_id')));
+        $levels = [];
+        $git = $DB->request([
+            'SELECT' => ['id', 'level'],
+            'FROM'   => 'glpi_groups',
+            'WHERE'  => ['id' => $ids]
+        ]);
+        foreach ($git as $grow) {
+            $levels[(int)$grow['id']] = (int)$grow['level'];
+        }
+        foreach ($rows as &$r) {
+            $r['level'] = $levels[$r['groups_id']] ?? 1;
+        }
+        unset($r);
+    }
+
+    usort($rows, function ($a, $b) use ($strategy) {
+        if ($strategy === 'deepest_first' && $a['level'] !== $b['level']) {
+            return $b['level'] <=> $a['level'];
+        }
+        if ($a['is_dynamic'] !== $b['is_dynamic']) {
+            return $b['is_dynamic'] <=> $a['is_dynamic'];
+        }
+        return $a['rel_id'] <=> $b['rel_id'];
+    });
+
+    return (int)$rows[0]['groups_id'];
+}
+
 function plugin_ldapdefaultgroup_get_config() {
     $context = 'ldapdefaultgroup';
     $values = Config::getConfigurationValues($context, [
         'only_when_empty',
         'override_manual',
-        'repair_on_delete'
+        'repair_on_delete',
+        'selection_strategy'
     ]);
     if (!isset($values['only_when_empty'])) {
         $values['only_when_empty'] = 1;
@@ -196,5 +251,108 @@ function plugin_ldapdefaultgroup_get_config() {
     if (!isset($values['repair_on_delete'])) {
         $values['repair_on_delete'] = 1;
     }
+    if (!isset($values['selection_strategy'])
+        || !in_array($values['selection_strategy'], ['dynamic_first', 'deepest_first'], true)) {
+        $values['selection_strategy'] = 'dynamic_first';
+    }
     return $values;
+}
+
+/**
+ * 只读预览：两套默认分组选择策略结果不同的 LDAP 用户。
+ * 不做任何写库操作，供人工判读后再决定是否回填存量。
+ */
+function plugin_ldapdefaultgroup_strategy_preview_rows($limit = 50) {
+    global $DB;
+
+    $users = [];
+    $it = $DB->request([
+        'SELECT' => ['id', 'name', 'groups_id'],
+        'FROM'   => 'glpi_users',
+        'WHERE'  => ['auths_id' => ['>', 0]]
+    ]);
+    foreach ($it as $row) {
+        $users[(int)$row['id']] = [
+            'id'        => (int)$row['id'],
+            'name'      => (string)$row['name'],
+            'groups_id' => (int)$row['groups_id'],
+        ];
+    }
+    if (count($users) === 0) {
+        return ['total' => 0, 'rows' => []];
+    }
+
+    $rels = [];
+    $it = $DB->request([
+        'SELECT' => ['id', 'users_id', 'groups_id', 'is_dynamic'],
+        'FROM'   => 'glpi_groups_users',
+        'WHERE'  => ['users_id' => array_keys($users)]
+    ]);
+    foreach ($it as $row) {
+        $uid = (int)$row['users_id'];
+        $rels[$uid][] = [
+            'rel_id'     => (int)$row['id'],
+            'groups_id'  => (int)$row['groups_id'],
+            'is_dynamic' => (int)$row['is_dynamic'],
+        ];
+    }
+
+    $groups = [];
+    $it = $DB->request([
+        'SELECT' => ['id', 'level', 'completename'],
+        'FROM'   => 'glpi_groups'
+    ]);
+    foreach ($it as $row) {
+        $groups[(int)$row['id']] = [
+            'level'        => (int)$row['level'],
+            'completename' => (string)$row['completename'],
+        ];
+    }
+
+    $diff = [];
+    foreach ($users as $uid => $u) {
+        if (empty($rels[$uid])) {
+            continue;
+        }
+        $candidates = $rels[$uid];
+        foreach ($candidates as &$c) {
+            $c['level'] = $groups[$c['groups_id']]['level'] ?? 1;
+        }
+        unset($c);
+
+        $dyn = $candidates;
+        usort($dyn, function ($a, $b) {
+            if ($a['is_dynamic'] !== $b['is_dynamic']) {
+                return $b['is_dynamic'] <=> $a['is_dynamic'];
+            }
+            return $a['rel_id'] <=> $b['rel_id'];
+        });
+        $deep = $candidates;
+        usort($deep, function ($a, $b) {
+            if ($a['level'] !== $b['level']) {
+                return $b['level'] <=> $a['level'];
+            }
+            if ($a['is_dynamic'] !== $b['is_dynamic']) {
+                return $b['is_dynamic'] <=> $a['is_dynamic'];
+            }
+            return $a['rel_id'] <=> $b['rel_id'];
+        });
+
+        $dyn_id  = (int)$dyn[0]['groups_id'];
+        $deep_id = (int)$deep[0]['groups_id'];
+        if ($dyn_id === $deep_id) {
+            continue;
+        }
+        $diff[] = [
+            'users_id'      => $uid,
+            'name'          => $u['name'],
+            'current'       => $u['groups_id'],
+            'dynamic_first' => $dyn_id,
+            'deepest_first' => $deep_id,
+            'dynamic_name'  => $groups[$dyn_id]['completename'] ?? ('#' . $dyn_id),
+            'deepest_name'  => $groups[$deep_id]['completename'] ?? ('#' . $deep_id),
+        ];
+    }
+
+    return ['total' => count($diff), 'rows' => array_slice($diff, 0, max(1, (int)$limit))];
 }

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LDAP Default Group
  * Description: 自动设置LDAP同步用户的默认分组为第一个群组
- * Version: 1.0.3
+ * Version: 1.1.0
  * Author: KISSWAM
  * Author URI: https://github.com/KissWam
  */
@@ -12,7 +12,7 @@ if (!defined('GLPI_ROOT')) {
     die('Sorry. You can\'t access this file directly.');
 }
 
-define('PLUGIN_LDAPDEFAULTGROUP_VERSION', '1.0.3');
+define('PLUGIN_LDAPDEFAULTGROUP_VERSION', '1.1.0');
 
 /**
  * 插件初始化函数
